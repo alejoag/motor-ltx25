@@ -3,7 +3,7 @@
 # Soporta: IC-LoRA (Depth/Pose desde Blender), Multi-Referencia (@etiquetas),
 # Sincronización de Audio/Voz, Upscaler Latente 1080p DFR y Tiled 4K.
 # ==============================================================================
-FROM runpod/worker-comfyui:latest
+FROM runpod/worker-comfyui:5.10.0-base
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PYTHONUNBUFFERED=1
@@ -32,7 +32,8 @@ RUN git clone --depth 1 https://github.com/Fannovel16/comfyui_controlnet_aux.git
     if [ -f comfyui_controlnet_aux/requirements.txt ]; then pip install --no-cache-dir -r comfyui_controlnet_aux/requirements.txt; fi
 
 # Dependencias del handler Serverless
-RUN pip install --no-cache-dir runpod websocket-client requests boto3 huggingface_hub
+COPY requirements.txt /requirements.txt
+RUN pip install --no-cache-dir -r /requirements.txt
 
 # Crear directorios estándar de modelos LTX-2.5
 WORKDIR /comfyui
