@@ -1,0 +1,390 @@
+{
+  "_studio_meta": {
+    "name": "Director Studio — LTX-2.5 Cinema Production Pipeline",
+    "version": "2.5.0",
+    "description": "Grafo parametrizado de ComfyUI para LTX-2.5 con IC-LoRA (Depth/Pose desde Blender), condicionamiento multi-referencia (@etiquetas), audio sincronizado, upscale espacial latente x2 + DFR (1080p) y re-detallado tiled 4K."
+  },
+  "1": {
+    "class_type": "LTXV25ModelsLoader",
+    "inputs": {
+      "diffusion_model": "ltx-2.5-22b-distilled-transformer-bf16.safetensors",
+      "text_encoder": "gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+      "video_vae": "ltx-2.5-video-vae-bf16.safetensors",
+      "audio_vae": "ltx-2.5-audio-vae-bf16.safetensors",
+      "weight_dtype": "bf16"
+    },
+    "_meta": {
+      "title": "LTX-2.5 Core Models Loader"
+    }
+  },
+  "2": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "{{POSITIVE_PROMPT}}",
+      "clip": ["1", 1]
+    },
+    "_meta": {
+      "title": "Prompt Positivo de Dirección"
+    }
+  },
+  "3": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "low quality, worst quality, deformed anatomy, blurry, watermark, text overlay, jittery motion, temporal flickering, plastic skin, amateur CGI",
+      "clip": ["1", 1]
+    },
+    "_meta": {
+      "title": "Prompt Negativo"
+    }
+  },
+  "10": {
+    "class_type": "VHS_LoadVideo",
+    "inputs": {
+      "video": "{{BLOCKING_VIDEO_FILENAME}}",
+      "force_rate": 24,
+      "force_size": "Custom",
+      "custom_width": 832,
+      "custom_height": 480,
+      "frame_load_cap": 121,
+      "skip_first_frames": 0,
+      "select_every_nth": 1
+    },
+    "_meta": {
+      "title": "Cargar Video Base de Blender (Blocking)"
+    }
+  },
+  "11": {
+    "class_type": "DepthAnythingV2Preprocessor",
+    "inputs": {
+      "ckpt_name": "depth_anything_v2_vitl.pth",
+      "resolution": 512,
+      "image": ["10", 0]
+    },
+    "_meta": {
+      "title": "Mapa de Profundidad (Depth Blocking)"
+    }
+  },
+  "12": {
+    "class_type": "DWPreprocessor",
+    "inputs": {
+      "detect_hand": "enable",
+      "detect_body": "enable",
+      "detect_face": "enable",
+      "resolution": 512,
+      "image": ["10", 0]
+    },
+    "_meta": {
+      "title": "Mapa de Pose y Actuación (DWPose)"
+    }
+  },
+  "13": {
+    "class_type": "ImageBlend",
+    "inputs": {
+      "blend_factor": 0.45,
+      "blend_mode": "normal",
+      "image1": ["11", 0],
+      "image2": ["12", 0]
+    },
+    "_meta": {
+      "title": "Fusión Estructural Depth + Pose"
+    }
+  },
+  "14": {
+    "class_type": "LTXV25ICLoRALoader",
+    "inputs": {
+      "model": ["1", 0],
+      "lora_name": "ltx-2.5-ic-lora-depth-pose-control-bf16.safetensors",
+      "strength_model": "{{BLOCKING_STRENGTH}}"
+    },
+    "_meta": {
+      "title": "LTX-2.5 IC-LoRA Control de Video"
+    }
+  },
+  "15": {
+    "class_type": "LTXVAddLatentGuide",
+    "inputs": {
+      "vae": ["1", 2],
+      "positive": ["2", 0],
+      "negative": ["3", 0],
+      "guide_images": ["13", 0],
+      "strength": "{{BLOCKING_STRENGTH}}",
+      "frame_idx": 0
+    },
+    "_meta": {
+      "title": "Inyección Guía Latente IC-LoRA"
+    }
+  },
+  "30": {
+    "class_type": "LTXV25MultiReferenceConditioning",
+    "inputs": {
+      "positive": ["15", 0],
+      "negative": ["15", 1],
+      "video_vae": ["1", 2],
+      "reference_order_map": "{{REFERENCE_ORDER_MAP}}",
+      "ref_strength": 0.88
+    },
+    "_meta": {
+      "title": "Condicionamiento Multi-Referencia LTX-2.5 (@etiquetas)"
+    }
+  },
+  "40": {
+    "class_type": "VHS_LoadAudioUpload",
+    "inputs": {
+      "audio": "{{AUDIO_FILENAME}}",
+      "start_time": 0,
+      "duration": 0
+    },
+    "_meta": {
+      "title": "Cargar Pista de Audio / Voz IA"
+    }
+  },
+  "41": {
+    "class_type": "LTXVReferenceAudio",
+    "inputs": {
+      "positive": ["30", 0],
+      "negative": ["30", 1],
+      "audio_vae": ["1", 3],
+      "audio": ["40", 0],
+      "audio_sync_strength": 0.95
+    },
+    "_meta": {
+      "title": "Sincronización Labial y Audio LTX-2.5"
+    }
+  },
+  "50": {
+    "class_type": "EmptyLTXVLatentVideo",
+    "inputs": {
+      "width": 832,
+      "height": 480,
+      "length": 121,
+      "batch_size": 1
+    },
+    "_meta": {
+      "title": "Canvas Latente Base 480p (16:9)"
+    }
+  },
+  "51": {
+    "class_type": "LTXVTiledFusionSampler",
+    "inputs": {
+      "model": ["14", 0],
+      "positive": ["41", 0],
+      "negative": ["41", 1],
+      "latent_image": ["50", 0],
+      "seed": "{{SEED}}",
+      "steps": 12,
+      "cfg": 3.0,
+      "denoise": 1.0,
+      "scheduler": "ltx_flow_distilled"
+    },
+    "_meta": {
+      "title": "Pasada 1 — Generación Base 480p Borrador"
+    }
+  },
+  "52": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": ["51", 0],
+      "vae": ["1", 2]
+    },
+    "_meta": {
+      "title": "Decodificar Frames 480p"
+    }
+  },
+  "53": {
+    "class_type": "VHS_VideoCombine",
+    "inputs": {
+      "images": ["52", 0],
+      "frame_rate": 24,
+      "loop_count": 0,
+      "filename_prefix": "director_studio_480p",
+      "format": "video/h264-mp4",
+      "pix_fmt": "yuv420p",
+      "crf": 18,
+      "save_metadata": true,
+      "pingpong": false,
+      "save_output": true
+    },
+    "_meta": {
+      "title": "Salida MP4 480p Borrador"
+    }
+  },
+  "60": {
+    "class_type": "LTXVCropGuides",
+    "inputs": {
+      "positive": ["41", 0],
+      "negative": ["41", 1],
+      "latent": ["51", 0]
+    },
+    "_meta": {
+      "title": "Recorte de Guías Pre-Upscale"
+    }
+  },
+  "61": {
+    "class_type": "LatentUpscaleModelLoader",
+    "inputs": {
+      "model_name": "ltx-2.5-latent-spatial-upscaler-x2-bf16.safetensors"
+    },
+    "_meta": {
+      "title": "Cargador Upscaler Latente Espacial x2"
+    }
+  },
+  "62": {
+    "class_type": "LTXV25LatentUpscale",
+    "inputs": {
+      "samples": ["60", 2],
+      "upscale_model": ["61", 0],
+      "vae": ["1", 2]
+    },
+    "_meta": {
+      "title": "LTX-2.5 Upscale Espacial Latente x2"
+    }
+  },
+  "63": {
+    "class_type": "LoraLoaderModelOnly",
+    "inputs": {
+      "model": ["1", 0],
+      "lora_name": "ltx-2.5-dfr-detail-refiner-bf16.safetensors",
+      "strength_model": 0.75
+    },
+    "_meta": {
+      "title": "LTX-2.5 DFR Detail Refiner LoRA"
+    }
+  },
+  "64": {
+    "class_type": "LTXVTiledFusionSampler",
+    "inputs": {
+      "model": ["63", 0],
+      "positive": ["60", 0],
+      "negative": ["60", 1],
+      "latent_image": ["62", 0],
+      "seed": "{{SEED}}",
+      "steps": 8,
+      "cfg": 2.5,
+      "denoise": 0.42,
+      "scheduler": "ltx_flow_distilled"
+    },
+    "_meta": {
+      "title": "Pasada 2 — Refinado DFR 1080p Producción"
+    }
+  },
+  "65": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": ["64", 0],
+      "vae": ["1", 2]
+    },
+    "_meta": {
+      "title": "Decodificar Frames Alta Definición"
+    }
+  },
+  "66": {
+    "class_type": "ImageScale",
+    "inputs": {
+      "upscale_method": "lanczos",
+      "width": 1920,
+      "height": 1080,
+      "crop": "center",
+      "image": ["65", 0]
+    },
+    "_meta": {
+      "title": "Conformado Exacto 1920x1080 (Full HD)"
+    }
+  },
+  "67": {
+    "class_type": "VHS_VideoCombine",
+    "inputs": {
+      "images": ["66", 0],
+      "frame_rate": 24,
+      "loop_count": 0,
+      "filename_prefix": "director_studio_1080p",
+      "format": "video/h264-mp4",
+      "pix_fmt": "yuv420p",
+      "crf": 16,
+      "save_metadata": true,
+      "pingpong": false,
+      "save_output": true
+    },
+    "_meta": {
+      "title": "Salida MP4 1080p Producción"
+    }
+  },
+  "70": {
+    "class_type": "ImageScale",
+    "inputs": {
+      "upscale_method": "lanczos",
+      "width": 3840,
+      "height": 2160,
+      "crop": "disabled",
+      "image": ["66", 0]
+    },
+    "_meta": {
+      "title": "Escalado Base a 3840x2160 (4K UHD)"
+    }
+  },
+  "71": {
+    "class_type": "VAEEncodeTiled",
+    "inputs": {
+      "pixels": ["70", 0],
+      "vae": ["1", 2],
+      "tile_size": 1024,
+      "overlap": 128,
+      "temporal_size": 32,
+      "temporal_overlap": 8
+    },
+    "_meta": {
+      "title": "Codificación Tiled 4K"
+    }
+  },
+  "72": {
+    "class_type": "LTXVTiledFusionSampler",
+    "inputs": {
+      "model": ["63", 0],
+      "positive": ["60", 0],
+      "negative": ["60", 1],
+      "latent_image": ["71", 0],
+      "seed": "{{SEED}}",
+      "steps": 6,
+      "cfg": 2.2,
+      "denoise": 0.28,
+      "tile_width": 1024,
+      "tile_height": 1024,
+      "tile_overlap": 128,
+      "scheduler": "ltx_flow_distilled"
+    },
+    "_meta": {
+      "title": "Pasada 3 — Re-detallado Tiled 4K Cinema"
+    }
+  },
+  "73": {
+    "class_type": "VAEDecodeTiled",
+    "inputs": {
+      "samples": ["72", 0],
+      "vae": ["1", 2],
+      "tile_size": 1024,
+      "overlap": 128,
+      "temporal_size": 32,
+      "temporal_overlap": 8
+    },
+    "_meta": {
+      "title": "Decodificación Tiled 4K"
+    }
+  },
+  "74": {
+    "class_type": "VHS_VideoCombine",
+    "inputs": {
+      "images": ["73", 0],
+      "frame_rate": 24,
+      "loop_count": 0,
+      "filename_prefix": "director_studio_4k",
+      "format": "video/h264-mp4",
+      "pix_fmt": "yuv420p",
+      "crf": 15,
+      "save_metadata": true,
+      "pingpong": false,
+      "save_output": true
+    },
+    "_meta": {
+      "title": "Salida MP4 4K Master"
+    }
+  }
+}
