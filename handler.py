@@ -1,5 +1,6 @@
 import base64
 import json
+import math
 import os
 import subprocess
 import time
@@ -15,6 +16,10 @@ COMFY_INPUT_DIR = Path("/comfyui/input")
 COMFY_OUTPUT_DIR = Path("/comfyui/output")
 COMFY_MODELS_DIR = Path("/comfyui/models")
 
+# 512 KB binarios (~683 KB en base64) por fragmento: muy por debajo del tope de 1 MB por chunk
+# del endpoint /stream/ de RunPod, permitiendo transferir videos de 50 MB, 200 MB o 1 GB sin límite total.
+STREAM_CHUNK_BYTES = 512 * 1024
+
 comfy_process = None
 
 REQUIRED_MODELS = [
@@ -22,31 +27,43 @@ REQUIRED_MODELS = [
         "diffusion_models",
         "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
         "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+        "https://huggingface.co/Lightricks/LTX-2.5",
     ),
     (
         "text_encoders",
         "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
         "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+        "https://huggingface.co/Lightricks/LTX-2.5",
     ),
     (
         "vae",
         "ltx-2.5-video-vae-conv-bf16.safetensors",
         "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/vae/ltx-2.5-video-vae-conv-bf16.safetensors",
+        "https://huggingface.co/Lightricks/LTX-2.5",
     ),
     (
         "vae",
         "ltx-2.5-audio-vae-bf16.safetensors",
         "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/vae/ltx-2.5-audio-vae-bf16.safetensors",
+        "https://huggingface.co/Lightricks/LTX-2.5",
     ),
     (
         "latent_upscale_models",
         "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
         "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+        "https://huggingface.co/Lightricks/LTX-2.5",
+    ),
+    (
+        "loras",
+        "ltx-2.3-22b-ic-lora-ingredients-0.9.safetensors",
+        "https://huggingface.co/Lightricks/LTX-2.3-22b-IC-LoRA-Ingredients/resolve/main/ltx-2.3-22b-ic-lora-ingredients-0.9.safetensors",
+        "https://huggingface.co/Lightricks/LTX-2.3-22b-IC-LoRA-Ingredients",
     ),
     (
         "loras",
         "ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors",
         "https://huggingface.co/Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control/resolve/main/ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors",
+        "https://huggingface.co/Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control",
     ),
 ]
 
@@ -63,7 +80,6 @@ def setup_model_directories() -> Path:
             if link_path.is_symlink():
                 link_path.unlink()
             elif link_path.exists():
-                # Mover contenido si existiera y reemplazar por enlace simbólico
                 if not any(link_path.iterdir()):
                     link_path.rmdir()
                     link_path.symlink_to(target)
@@ -78,20 +94,21 @@ def setup_model_directories() -> Path:
     return COMFY_MODELS_DIR
 
 
-def ensure_models_downloaded(job: dict | None = None):
-    """Descarga en Python puro los pesos oficiales de LTX-2.5 (sin depender de scripts .sh)."""
+def iter_ensure_models_downloaded():
+    """Generador que descarga los pesos oficiales de LTX-2.5 + Ingredients IC-LoRA reportando avance."""
     model_root = setup_model_directories()
     hf_token = (os.environ.get("HF_TOKEN") or "").strip()
     headers = {"Authorization": f"Bearer {hf_token}"} if hf_token else {}
 
     total = len(REQUIRED_MODELS)
-    for idx, (subfolder, filename, url) in enumerate(REQUIRED_MODELS, start=1):
+    newly_downloaded = False
+
+    for idx, (subfolder, filename, url, repo_page) in enumerate(REQUIRED_MODELS, start=1):
         dest_dir = model_root / subfolder
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_file = dest_dir / filename
-
-        # También asegurar visibilidad en /comfyui/models/<subfolder>/<filename>
         comfy_file = COMFY_MODELS_DIR / subfolder / filename
+
         if dest_file.exists() and dest_file.stat().st_size > 1_000_000:
             if not comfy_file.exists():
                 try:
@@ -100,14 +117,11 @@ def ensure_models_downloaded(job: dict | None = None):
                     pass
             continue
 
-        if job is not None:
-            runpod.serverless.progress_update(
-                job,
-                {
-                    "percent": min(19, 8 + idx * 2),
-                    "stage": f"Descargando motor LTX-2.5 ({idx}/{total})...",
-                },
-            )
+        yield {
+            "type": "progress",
+            "percent": min(19, 6 + idx * 2),
+            "stage": f"Descargando modelos LTX-2.5 + Ingredients ({idx}/{total})...",
+        }
 
         print(f"[Director Studio] Descargando {filename} ({idx}/{total})...", flush=True)
         part_file = dest_dir / f"{filename}.part"
@@ -115,9 +129,9 @@ def ensure_models_downloaded(job: dict | None = None):
         with requests.get(url, headers=headers, stream=True, timeout=120, allow_redirects=True) as resp:
             if resp.status_code in (401, 403):
                 raise RuntimeError(
-                    f"HuggingFace rechazó la descarga de {filename} (HTTP {resp.status_code}). "
-                    "Verifica que la variable HF_TOKEN esté guardada en RunPod y que hayas hecho clic "
-                    "en 'Agree and access repository' en https://huggingface.co/Lightricks/LTX-2.5."
+                    f"Falta aceptar el permiso gratuito en HuggingFace para '{filename}' (HTTP {resp.status_code}). "
+                    f"Entra a {repo_page} con tu cuenta de HuggingFace, haz clic en 'Agree and access repository' "
+                    "y vuelve a lanzar la toma."
                 )
             resp.raise_for_status()
 
@@ -127,6 +141,7 @@ def ensure_models_downloaded(job: dict | None = None):
                         f.write(chunk)
 
         part_file.replace(dest_file)
+        newly_downloaded = True
         if not comfy_file.exists():
             try:
                 comfy_file.symlink_to(dest_file)
@@ -134,13 +149,16 @@ def ensure_models_downloaded(job: dict | None = None):
                 pass
         print(f"[Director Studio] Listo: {filename}", flush=True)
 
+    # Si ComfyUI ya estaba abierto y descargamos un LoRA nuevo, refrescar lista de modelos
+    if newly_downloaded:
+        try:
+            requests.get(f"http://{COMFY_HOST}/object_info", timeout=5)
+        except Exception:
+            pass
 
-def ensure_comfyui_running(job: dict | None = None):
-    """Descarga modelos faltantes e inicia ComfyUI en segundo plano una única vez."""
+
+def start_comfyui_if_needed():
     global comfy_process
-
-    ensure_models_downloaded(job)
-
     try:
         r = requests.get(f"http://{COMFY_HOST}/system_stats", timeout=2)
         if r.status_code == 200:
@@ -178,7 +196,7 @@ def ensure_comfyui_running(job: dict | None = None):
 
 
 def save_incoming_media(job_input: dict):
-    """Guarda el video blocking (.mp4), referencias (@etiquetas) y audios (.wav/.mp3) en /comfyui/input."""
+    """Guarda video blocking (.mp4), hoja de referencias (@etiquetas) y audios en /comfyui/input."""
     media_items = job_input.get("media") or job_input.get("images") or []
     for item in media_items:
         name = os.path.basename(item.get("name") or "")
@@ -196,53 +214,36 @@ def save_incoming_media(job_input: dict):
 def stage_message_for_node(node_id: str) -> str:
     nid = str(node_id or "")
     if nid in {"10", "11", "14", "15"}:
-        return "Analizando blocking de Blender..."
+        return "Analizando blocking 3D de Blender..."
+    if nid in {"16", "17", "18", "19"}:
+        return "Inyectando referencias visuales (@etiquetas)..."
     if nid in {"59", "71", "73"}:
-        return "Finalizando archivo..."
+        return "Empaquetando máster MP4 sin compresión..."
     if nid in {"72"}:
         return "Escalando máster 4K..."
     return "Generando video con LTX-2.5..."
 
 
-def upload_to_s3_if_configured(file_path: Path) -> str | None:
-    bucket_name = os.environ.get("BUCKET_NAME")
-    endpoint_url = os.environ.get("BUCKET_ENDPOINT_URL")
-    access_key = os.environ.get("BUCKET_ACCESS_KEY_ID")
-    secret_key = os.environ.get("BUCKET_SECRET_ACCESS_KEY")
-
-    if not (bucket_name and access_key and secret_key):
-        return None
-
-    import boto3
-
-    s3 = boto3.client(
-        "s3",
-        endpoint_url=endpoint_url,
-        aws_access_key_id=access_key,
-        aws_secret_access_key=secret_key,
-    )
-    key = f"director_studio/{int(time.time())}_{file_path.name}"
-    s3.upload_file(str(file_path), bucket_name, key, ExtraArgs={"ContentType": "video/mp4"})
-    presigned = s3.generate_presigned_url(
-        "get_object",
-        Params={"Bucket": bucket_name, "Key": key},
-        ExpiresIn=86400,
-    )
-    return presigned
-
-
 def handler(job: dict):
+    """
+    Handler generador por streaming: envía actualizaciones en vivo y transfiere el archivo MP4
+    en fragmentos de 512 KB por /stream/{job_id}, eliminando por completo el tope de 20 MB de RunPod.
+    """
     try:
-        ensure_comfyui_running(job)
+        for dl_msg in iter_ensure_models_downloaded():
+            yield dl_msg
+        start_comfyui_if_needed()
     except Exception as exc:
-        return {"error": str(exc)}
+        yield {"type": "error", "error": str(exc)}
+        return
 
     job_input = job.get("input") or {}
     workflow = job_input.get("workflow")
     studio_meta = job_input.get("studio_meta") or {}
 
     if not workflow:
-        return {"error": "No se recibió un grafo workflow válido en la petición."}
+        yield {"type": "error", "error": "No se recibió un grafo workflow válido en la petición."}
+        return
 
     save_incoming_media(job_input)
 
@@ -257,7 +258,8 @@ def handler(job: dict):
     )
     if queue_resp.status_code != 200:
         ws.close()
-        return {"error": f"ComfyUI rechazó el grafo: {queue_resp.text}"}
+        yield {"type": "error", "error": f"ComfyUI rechazó el grafo: {queue_resp.text}"}
+        return
 
     prompt_id = queue_resp.json().get("prompt_id")
     total_nodes = max(1, len(workflow))
@@ -270,10 +272,11 @@ def handler(job: dict):
                 raw_msg = ws.recv()
             except websocket.WebSocketConnectionClosedException:
                 execution_error_msg = (
-                    "ComfyUI cerró la conexión inesperadamente (posible pico de memoria RAM/VRAM en la GPU). "
-                    "Intenta con una duración más corta (2s o 4s) o menos referencias."
+                    "ComfyUI cerró la conexión inesperadamente (pico de memoria en la GPU). "
+                    "Asegúrate de usar una GPU de 48 GB o 80 GB."
                 )
                 break
+
             if isinstance(raw_msg, bytes):
                 continue
             msg = json.loads(raw_msg)
@@ -285,7 +288,6 @@ def handler(job: dict):
                 node_id = data.get("node_id", "?")
                 exc_msg = data.get("exception_message", "Error interno en ComfyUI")
                 execution_error_msg = f"Error en nodo #{node_id} ({node_type}): {exc_msg}"
-                print(f"[Director Studio] {execution_error_msg}", flush=True)
                 break
 
             if msg_type == "executing":
@@ -294,60 +296,59 @@ def handler(job: dict):
                     break
                 if current_node is not None:
                     executed_nodes += 1
-                    base_pct = min(92, int(20 + (executed_nodes / total_nodes) * 70))
-                    runpod.serverless.progress_update(
-                        job,
-                        {
-                            "percent": base_pct,
-                            "stage": stage_message_for_node(current_node),
-                        },
-                    )
+                    base_pct = min(90, int(20 + (executed_nodes / total_nodes) * 68))
+                    yield {
+                        "type": "progress",
+                        "percent": base_pct,
+                        "stage": stage_message_for_node(current_node),
+                    }
             elif msg_type == "progress":
                 step_val = data.get("value", 0)
                 step_max = max(1, data.get("max", 1))
                 node_id = data.get("node", "")
-                fine_pct = min(95, int(35 + (step_val / step_max) * 55))
-                runpod.serverless.progress_update(
-                    job,
-                    {
-                        "percent": fine_pct,
-                        "stage": stage_message_for_node(node_id),
-                    },
-                )
+                fine_pct = min(92, int(35 + (step_val / step_max) * 55))
+                yield {
+                    "type": "progress",
+                    "percent": fine_pct,
+                    "stage": stage_message_for_node(node_id),
+                }
     finally:
         ws.close()
 
     if execution_error_msg:
-        return {"error": execution_error_msg}
+        yield {"type": "error", "error": execution_error_msg}
+        return
 
-    # Recuperar archivo MP4 generado desde el historial de ComfyUI
     hist_resp = requests.get(f"http://{COMFY_HOST}/history/{prompt_id}", timeout=30)
     history = hist_resp.json().get(prompt_id, {})
 
-    # Verificar si ComfyUI registró un error en el historial
     status_info = history.get("status") or {}
     if status_info.get("status_str") == "error":
         msgs = status_info.get("messages") or []
-        return {"error": f"ComfyUI devolvió un error al procesar la toma: {json.dumps(msgs)[-800:]}"}
+        yield {"type": "error", "error": f"ComfyUI devolvió un error: {json.dumps(msgs)[-800:]}"}
+        return
 
     outputs = history.get("outputs", {})
 
     mp4_file_path = None
     for _node_id, node_out in outputs.items():
         candidates = (node_out.get("gifs") or []) + (node_out.get("videos") or []) + (node_out.get("images") or [])
+        # Priorizar el archivo con audio mezclado (-audio.mp4) si VHS_VideoCombine generó ambos
+        mp4_candidates = []
         for item in candidates:
             fullpath = item.get("fullpath")
             if fullpath and fullpath.endswith(".mp4") and Path(fullpath).exists():
-                mp4_file_path = Path(fullpath)
-                break
+                mp4_candidates.append(Path(fullpath))
+                continue
             fname = item.get("filename", "")
             subfolder = item.get("subfolder", "")
             if fname.endswith(".mp4"):
                 candidate_path = COMFY_OUTPUT_DIR / subfolder / fname
                 if candidate_path.exists():
-                    mp4_file_path = candidate_path
-                    break
-        if mp4_file_path:
+                    mp4_candidates.append(candidate_path)
+        if mp4_candidates:
+            audio_preferred = [p for p in mp4_candidates if "-audio" in p.name]
+            mp4_file_path = audio_preferred[0] if audio_preferred else mp4_candidates[-1]
             break
 
     if not mp4_file_path:
@@ -356,34 +357,39 @@ def handler(job: dict):
             mp4_file_path = mp4s[0]
 
     if not mp4_file_path or not mp4_file_path.exists():
-        return {
-            "error": (
-                "ComfyUI finalizó pero no se encontró el archivo MP4 resultante. "
-                f"Resumen de salidas: {json.dumps(outputs)[:600]}"
-            )
+        yield {
+            "type": "error",
+            "error": f"ComfyUI finalizó pero no se encontró el archivo MP4. Salidas: {json.dumps(outputs)[:500]}",
         }
+        return
 
-    s3_url = upload_to_s3_if_configured(mp4_file_path)
-    if s3_url:
-        return {
+    # Transferir el MP4 íntegro en fragmentos de 512 KB sin límite de tamaño total ni pérdida de calidad
+    raw_bytes = mp4_file_path.read_bytes()
+    total_size = len(raw_bytes)
+    total_chunks = max(1, math.ceil(total_size / STREAM_CHUNK_BYTES))
+
+    for chunk_idx in range(total_chunks):
+        start = chunk_idx * STREAM_CHUNK_BYTES
+        end = min(total_size, start + STREAM_CHUNK_BYTES)
+        b64_part = base64.b64encode(raw_bytes[start:end]).decode("utf-8")
+
+        yield {
+            "type": "video_chunk",
+            "index": chunk_idx,
+            "total": total_chunks,
+            "filename": mp4_file_path.name,
             "seed": studio_meta.get("seed"),
             "resolution": studio_meta.get("resolution"),
-            "video": {
-                "filename": mp4_file_path.name,
-                "type": "s3_url",
-                "url": s3_url,
-            },
+            "data": b64_part,
         }
 
-    encoded_mp4 = base64.b64encode(mp4_file_path.read_bytes()).decode("utf-8")
-    return {
+    yield {
+        "type": "done",
+        "filename": mp4_file_path.name,
         "seed": studio_meta.get("seed"),
         "resolution": studio_meta.get("resolution"),
-        "video": {
-            "filename": mp4_file_path.name,
-            "type": "base64",
-            "data": encoded_mp4,
-        },
+        "bytes": total_size,
+        "total_chunks": total_chunks,
     }
 
 
