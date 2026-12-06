@@ -13,22 +13,140 @@ import websocket
 COMFY_HOST = "127.0.0.1:8188"
 COMFY_INPUT_DIR = Path("/comfyui/input")
 COMFY_OUTPUT_DIR = Path("/comfyui/output")
+COMFY_MODELS_DIR = Path("/comfyui/models")
 
 comfy_process = None
 
+REQUIRED_MODELS = [
+    (
+        "diffusion_models",
+        "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+        "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+    ),
+    (
+        "text_encoders",
+        "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+        "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+    ),
+    (
+        "vae",
+        "ltx-2.5-video-vae-bf16.safetensors",
+        "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/vae/ltx-2.5-video-vae-bf16.safetensors",
+    ),
+    (
+        "vae",
+        "ltx-2.5-audio-vae-bf16.safetensors",
+        "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/vae/ltx-2.5-audio-vae-bf16.safetensors",
+    ),
+    (
+        "latent_upscale_models",
+        "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+        "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+    ),
+    (
+        "loras",
+        "ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors",
+        "https://huggingface.co/Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control/resolve/main/ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors",
+    ),
+]
 
-def ensure_comfyui_running():
-    """Inicia ComfyUI en segundo plano una única vez cuando despierta el worker."""
+
+def setup_model_directories() -> Path:
+    """Si existe /runpod-volume, enlaza las carpetas de modelos allí para conservar la caché."""
+    volume_dir = Path("/runpod-volume")
+    if volume_dir.exists() and volume_dir.is_dir():
+        model_root = volume_dir / "ltx25_models"
+        for sub in ["diffusion_models", "text_encoders", "vae", "loras", "latent_upscale_models"]:
+            target = model_root / sub
+            target.mkdir(parents=True, exist_ok=True)
+            link_path = COMFY_MODELS_DIR / sub
+            if link_path.is_symlink():
+                link_path.unlink()
+            elif link_path.exists():
+                # Mover contenido si existiera y reemplazar por enlace simbólico
+                if not any(link_path.iterdir()):
+                    link_path.rmdir()
+                    link_path.symlink_to(target)
+                else:
+                    return COMFY_MODELS_DIR
+            else:
+                link_path.symlink_to(target)
+        return model_root
+
+    for sub in ["diffusion_models", "text_encoders", "vae", "loras", "latent_upscale_models"]:
+        (COMFY_MODELS_DIR / sub).mkdir(parents=True, exist_ok=True)
+    return COMFY_MODELS_DIR
+
+
+def ensure_models_downloaded(job: dict | None = None):
+    """Descarga en Python puro los pesos oficiales de LTX-2.5 (sin depender de scripts .sh)."""
+    model_root = setup_model_directories()
+    hf_token = (os.environ.get("HF_TOKEN") or "").strip()
+    headers = {"Authorization": f"Bearer {hf_token}"} if hf_token else {}
+
+    total = len(REQUIRED_MODELS)
+    for idx, (subfolder, filename, url) in enumerate(REQUIRED_MODELS, start=1):
+        dest_dir = model_root / subfolder
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_file = dest_dir / filename
+
+        # También asegurar visibilidad en /comfyui/models/<subfolder>/<filename>
+        comfy_file = COMFY_MODELS_DIR / subfolder / filename
+        if dest_file.exists() and dest_file.stat().st_size > 1_000_000:
+            if not comfy_file.exists():
+                try:
+                    comfy_file.symlink_to(dest_file)
+                except Exception:
+                    pass
+            continue
+
+        if job is not None:
+            runpod.serverless.progress_update(
+                job,
+                {
+                    "percent": min(19, 8 + idx * 2),
+                    "stage": f"Descargando motor LTX-2.5 ({idx}/{total})...",
+                },
+            )
+
+        print(f"[Director Studio] Descargando {filename} ({idx}/{total})...", flush=True)
+        part_file = dest_dir / f"{filename}.part"
+
+        with requests.get(url, headers=headers, stream=True, timeout=120, allow_redirects=True) as resp:
+            if resp.status_code in (401, 403):
+                raise RuntimeError(
+                    f"HuggingFace rechazó la descarga de {filename} (HTTP {resp.status_code}). "
+                    "Verifica que la variable HF_TOKEN esté guardada en RunPod y que hayas hecho clic "
+                    "en 'Agree and access repository' en https://huggingface.co/Lightricks/LTX-2.5."
+                )
+            resp.raise_for_status()
+
+            with open(part_file, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=8 * 1024 * 1024):
+                    if chunk:
+                        f.write(chunk)
+
+        part_file.replace(dest_file)
+        if not comfy_file.exists():
+            try:
+                comfy_file.symlink_to(dest_file)
+            except Exception:
+                pass
+        print(f"[Director Studio] Listo: {filename}", flush=True)
+
+
+def ensure_comfyui_running(job: dict | None = None):
+    """Descarga modelos faltantes e inicia ComfyUI en segundo plano una única vez."""
     global comfy_process
+
+    ensure_models_downloaded(job)
+
     try:
         r = requests.get(f"http://{COMFY_HOST}/system_stats", timeout=2)
         if r.status_code == 200:
             return
     except Exception:
         pass
-
-    if os.path.exists("/download_models.sh"):
-        subprocess.run(["/download_models.sh"], check=False)
 
     COMFY_INPUT_DIR.mkdir(parents=True, exist_ok=True)
     COMFY_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -75,12 +193,12 @@ def save_incoming_media(job_input: dict):
 
 def stage_message_for_node(node_id: str) -> str:
     nid = str(node_id or "")
-    if nid in {"10", "11", "12", "13", "14", "15"}:
+    if nid in {"10", "11", "14", "15"}:
         return "Analizando blocking de Blender..."
-    if nid in {"53", "67", "74"}:
+    if nid in {"59", "71", "73"}:
         return "Finalizando archivo..."
-    if nid in {"70", "71", "72", "73"}:
-        return "Re-detallando máster 4K con LTX-2.5..."
+    if nid in {"72"}:
+        return "Escalando máster 4K..."
     return "Generando video con LTX-2.5..."
 
 
@@ -112,7 +230,10 @@ def upload_to_s3_if_configured(file_path: Path) -> str | None:
 
 
 def handler(job: dict):
-    ensure_comfyui_running()
+    try:
+        ensure_comfyui_running(job)
+    except Exception as exc:
+        return {"error": str(exc)}
 
     job_input = job.get("input") or {}
     workflow = job_input.get("workflow")
@@ -198,7 +319,6 @@ def handler(job: dict):
             break
 
     if not mp4_file_path:
-        # Búsqueda de respaldo por el MP4 más reciente en /comfyui/output
         mp4s = sorted(COMFY_OUTPUT_DIR.rglob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
         if mp4s:
             mp4_file_path = mp4s[0]
@@ -232,4 +352,3 @@ def handler(job: dict):
 
 if __name__ == "__main__":
     runpod.serverless.start({"handler": handler})
-
