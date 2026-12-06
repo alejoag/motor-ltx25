@@ -28,10 +28,10 @@
   "3": {
     "class_type": "VAELoader",
     "inputs": {
-      "vae_name": "ltx-2.5-video-vae-bf16.safetensors"
+      "vae_name": "ltx-2.5-video-vae-conv-bf16.safetensors"
     },
     "_meta": {
-      "title": "LTX-2.5 Video VAE"
+      "title": "LTX-2.5 Video VAE (Low-Memory Conv)"
     }
   },
   "4": {
@@ -80,8 +80,8 @@
       "video": "{{BLOCKING_VIDEO_FILENAME}}",
       "force_rate": 24,
       "force_size": "Custom",
-      "custom_width": 832,
-      "custom_height": 480,
+      "custom_width": 896,
+      "custom_height": 512,
       "frame_load_cap": 97,
       "skip_first_frames": 0,
       "select_every_nth": 1
@@ -177,8 +177,8 @@
   "50": {
     "class_type": "EmptyLTXVLatentVideo",
     "inputs": {
-      "width": 832,
-      "height": 480,
+      "width": 896,
+      "height": 512,
       "length": 97,
       "batch_size": 1
     },

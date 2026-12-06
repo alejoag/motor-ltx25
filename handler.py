@@ -30,8 +30,8 @@ REQUIRED_MODELS = [
     ),
     (
         "vae",
-        "ltx-2.5-video-vae-bf16.safetensors",
-        "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/vae/ltx-2.5-video-vae-bf16.safetensors",
+        "ltx-2.5-video-vae-conv-bf16.safetensors",
+        "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/vae/ltx-2.5-video-vae-conv-bf16.safetensors",
     ),
     (
         "vae",
@@ -157,6 +157,8 @@ def ensure_comfyui_running(job: dict | None = None):
             "/comfyui/main.py",
             "--disable-auto-launch",
             "--disable-metadata",
+            "--lowvram",
+            "--cache-none",
             "--listen",
             "127.0.0.1",
             "--port",
@@ -264,7 +266,14 @@ def handler(job: dict):
 
     try:
         while True:
-            raw_msg = ws.recv()
+            try:
+                raw_msg = ws.recv()
+            except websocket.WebSocketConnectionClosedException:
+                execution_error_msg = (
+                    "ComfyUI cerró la conexión inesperadamente (posible pico de memoria RAM/VRAM en la GPU). "
+                    "Intenta con una duración más corta (2s o 4s) o menos referencias."
+                )
+                break
             if isinstance(raw_msg, bytes):
                 continue
             msg = json.loads(raw_msg)
