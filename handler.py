@@ -260,6 +260,7 @@ def handler(job: dict):
     prompt_id = queue_resp.json().get("prompt_id")
     total_nodes = max(1, len(workflow))
     executed_nodes = 0
+    execution_error_msg = None
 
     try:
         while True:
@@ -269,6 +270,14 @@ def handler(job: dict):
             msg = json.loads(raw_msg)
             msg_type = msg.get("type")
             data = msg.get("data") or {}
+
+            if msg_type == "execution_error" and data.get("prompt_id") == prompt_id:
+                node_type = data.get("node_type", "desconocido")
+                node_id = data.get("node_id", "?")
+                exc_msg = data.get("exception_message", "Error interno en ComfyUI")
+                execution_error_msg = f"Error en nodo #{node_id} ({node_type}): {exc_msg}"
+                print(f"[Director Studio] {execution_error_msg}", flush=True)
+                break
 
             if msg_type == "executing":
                 current_node = data.get("node")
@@ -299,15 +308,29 @@ def handler(job: dict):
     finally:
         ws.close()
 
+    if execution_error_msg:
+        return {"error": execution_error_msg}
+
     # Recuperar archivo MP4 generado desde el historial de ComfyUI
     hist_resp = requests.get(f"http://{COMFY_HOST}/history/{prompt_id}", timeout=30)
     history = hist_resp.json().get(prompt_id, {})
+
+    # Verificar si ComfyUI registró un error en el historial
+    status_info = history.get("status") or {}
+    if status_info.get("status_str") == "error":
+        msgs = status_info.get("messages") or []
+        return {"error": f"ComfyUI devolvió un error al procesar la toma: {json.dumps(msgs)[-800:]}"}
+
     outputs = history.get("outputs", {})
 
     mp4_file_path = None
     for _node_id, node_out in outputs.items():
         candidates = (node_out.get("gifs") or []) + (node_out.get("videos") or []) + (node_out.get("images") or [])
         for item in candidates:
+            fullpath = item.get("fullpath")
+            if fullpath and fullpath.endswith(".mp4") and Path(fullpath).exists():
+                mp4_file_path = Path(fullpath)
+                break
             fname = item.get("filename", "")
             subfolder = item.get("subfolder", "")
             if fname.endswith(".mp4"):
@@ -324,7 +347,12 @@ def handler(job: dict):
             mp4_file_path = mp4s[0]
 
     if not mp4_file_path or not mp4_file_path.exists():
-        return {"error": "ComfyUI finalizó pero no se encontró el archivo MP4 resultante."}
+        return {
+            "error": (
+                "ComfyUI finalizó pero no se encontró el archivo MP4 resultante. "
+                f"Resumen de salidas: {json.dumps(outputs)[:600]}"
+            )
+        }
 
     s3_url = upload_to_s3_if_configured(mp4_file_path)
     if s3_url:
