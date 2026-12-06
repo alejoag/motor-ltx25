@@ -24,6 +24,8 @@ fi
 HF_AUTH_HEADER=()
 if [ -n "${HF_TOKEN:-}" ]; then
   HF_AUTH_HEADER=(-H "Authorization: Bearer ${HF_TOKEN}")
+else
+  echo "[Director Studio] ADVERTENCIA: HF_TOKEN no configurado. Lightricks/LTX-2.5 requiere un token gratuito de HuggingFace."
 fi
 
 download_if_missing() {
@@ -38,35 +40,30 @@ download_if_missing() {
   fi
 }
 
-# Repositorio configurable por variables de entorno (permite actualizar pesos sin reconstruir imagen)
-LTX_REPO="${LTX25_HF_REPO:-Lightricks/LTX-Video}"
+# Pesos oficiales LTX-2.5 (int8-convrot optimizado para 48GB+ VRAM como L40S/A40/A100)
+download_if_missing \
+  "$MODEL_ROOT/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors" \
+  "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"
 
 download_if_missing \
-  "$MODEL_ROOT/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors" \
-  "https://huggingface.co/${LTX_REPO}/resolve/main/ltx-2.5-22b-distilled-transformer-bf16.safetensors" || true
-
-download_if_missing \
-  "$MODEL_ROOT/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors" \
-  "https://huggingface.co/${LTX_REPO}/resolve/main/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors" || true
+  "$MODEL_ROOT/text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors" \
+  "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"
 
 download_if_missing \
   "$MODEL_ROOT/vae/ltx-2.5-video-vae-bf16.safetensors" \
-  "https://huggingface.co/${LTX_REPO}/resolve/main/ltx-2.5-video-vae-bf16.safetensors" || true
+  "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/vae/ltx-2.5-video-vae-bf16.safetensors"
 
 download_if_missing \
   "$MODEL_ROOT/vae/ltx-2.5-audio-vae-bf16.safetensors" \
-  "https://huggingface.co/${LTX_REPO}/resolve/main/ltx-2.5-audio-vae-bf16.safetensors" || true
+  "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/vae/ltx-2.5-audio-vae-bf16.safetensors"
 
 download_if_missing \
-  "$MODEL_ROOT/loras/ltx-2.5-ic-lora-depth-pose-control-bf16.safetensors" \
-  "https://huggingface.co/${LTX_REPO}/resolve/main/ltx-2.5-ic-lora-depth-pose-control-bf16.safetensors" || true
+  "$MODEL_ROOT/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors" \
+  "https://huggingface.co/Lightricks/LTX-2.5/resolve/main/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
 
+# IC-LoRA Union Control oficial para seguir el blocking de Blender (público en HuggingFace)
 download_if_missing \
-  "$MODEL_ROOT/loras/ltx-2.5-dfr-detail-refiner-bf16.safetensors" \
-  "https://huggingface.co/${LTX_REPO}/resolve/main/ltx-2.5-dfr-detail-refiner-bf16.safetensors" || true
+  "$MODEL_ROOT/loras/ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors" \
+  "https://huggingface.co/Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control/resolve/main/ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors"
 
-download_if_missing \
-  "$MODEL_ROOT/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16.safetensors" \
-  "https://huggingface.co/${LTX_REPO}/resolve/main/ltx-2.5-latent-spatial-upscaler-x2-bf16.safetensors" || true
-
-echo "[Director Studio] Verificación de modelos LTX-2.5 completada."
+echo "[Director Studio] Todos los modelos LTX-2.5 están listos."

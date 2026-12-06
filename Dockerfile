@@ -1,7 +1,7 @@
 # ==============================================================================
-# Director Studio — Worker Serverless para RunPod (ComfyUI + LTX-2.5)
-# Soporta: IC-LoRA (Depth/Pose desde Blender), Multi-Referencia (@etiquetas),
-# Sincronización de Audio/Voz, Upscaler Latente 1080p DFR y Tiled 4K.
+# Director Studio — Worker Serverless para RunPod (ComfyUI + LTX-2.5 Oficial)
+# Soporta: IC-LoRA Union Control (Blender), Multi-Referencia (@etiquetas),
+# Audio sincronizado, Upscaler Latente 1080p y salida 4K.
 # ==============================================================================
 FROM runpod/worker-comfyui:5.10.0-base
 
@@ -9,7 +9,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 ENV PYTHONUNBUFFERED=1
 ENV COMFYUI_PATH=/comfyui
 
-# Herramientas de sistema y FFmpeg para muxing H.264 MP4 de alta calidad
+# Herramientas de sistema y FFmpeg para muxing H.264 MP4
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     wget \
@@ -19,7 +19,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
-# Instalar nodos personalizados requeridos por el pipeline LTX-2.5
+# Actualizar ComfyUI core para asegurar soporte nativo completo de LTX-2.5 + Gemma-4
+WORKDIR /comfyui
+RUN git fetch --all && git pull --ff-only || true
+RUN pip install --no-cache-dir -r requirements.txt || true
+
+# Instalar nodos personalizados oficiales requeridos por el pipeline LTX-2.5
 WORKDIR /comfyui/custom_nodes
 
 RUN git clone --depth 1 https://github.com/Lightricks/ComfyUI-LTXVideo.git && \
@@ -35,7 +40,7 @@ RUN git clone --depth 1 https://github.com/Fannovel16/comfyui_controlnet_aux.git
 COPY requirements.txt /requirements.txt
 RUN pip install --no-cache-dir -r /requirements.txt
 
-# Crear directorios estándar de modelos LTX-2.5
+# Directorios estándar de modelos LTX-2.5
 WORKDIR /comfyui
 RUN mkdir -p \
     models/diffusion_models \
@@ -46,7 +51,6 @@ RUN mkdir -p \
     input \
     output
 
-# Copiar workflow base documentado, gestor de modelos en caché y handler Serverless
 COPY workflow_ltx25.json /comfyui/workflow_ltx25.json
 COPY download_models.sh /download_models.sh
 COPY handler.py /handler.py
